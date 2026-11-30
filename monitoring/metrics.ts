@@ -1,8 +1,9 @@
 // The Prometheus registry. Metric names and outcome labels are those of the previous Guardian daemon, so
 // the `Guardian daemon` dashboard reads them unchanged; the receiver's own state is under
 // `lido_lend_guardian_monitor_`. Label values come from closed sets, never from the stream, except the
-// daemon's build, of which one series is kept. Times arrive in milliseconds, as the daemon sends them, and
-// are exposed in seconds.
+// daemon's build, of which one series is kept, and the deposits of the last risk decisions, of which the
+// receiver keeps a bounded number. Times arrive in milliseconds, as the daemon sends them, and are exposed
+// in seconds.
 
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from '@prometheus-io/client';
 import type { BuildInfo } from '../daemon/main.ts';
@@ -35,7 +36,23 @@ export type TransactionStep =
   | 'skipped'
   | 'nonce-cleared';
 
-export type AnchorResult = 'none' | 'suspect' | 'flag' | 'incomplete';
+const ANCHOR_RESULTS = ['none', 'suspect', 'flag', 'incomplete'] as const;
+
+export type AnchorResult = (typeof ANCHOR_RESULTS)[number];
+
+/** The report that screening requires for a deposit. */
+export type RiskAction = Extract<AnchorResult, 'suspect' | 'flag'>;
+
+/** One deposit that requires a report, with the labels of its series. */
+export interface RiskDecision {
+  readonly action: RiskAction;
+  readonly marketId: string;
+  readonly borrower: string;
+  readonly transactionHash: string;
+  readonly logIndex: number;
+  /** When the receiver accepted the decision, in Unix milliseconds. */
+  readonly decidedAtMs: number;
+}
 
 /** The times of an event that took a while, in Unix milliseconds. */
 export interface Span {
@@ -83,6 +100,8 @@ export interface Block {
   readonly timestamp: number;
 }
 
+const LOG_LEVELS = ['info', 'warn', 'error'] as const satisfies readonly Level[];
+
 const SECONDS_BUCKETS = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
 
 const CYCLE_BUCKETS = [1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800];
@@ -127,6 +146,7 @@ export class Metrics {
   readonly #lastDuration = this.#gauge(
     `${DAEMON}last_cycle_duration_seconds`,
     'Duration of the last finished or failed cycle.',
+    ['chain_id'],
   );
 
   readonly #cycleDuration = this.#histogram(
@@ -139,11 +159,13 @@ export class Metrics {
   readonly #reportBlockNumber = this.#gauge(
     `${DAEMON}report_block_number`,
     'Report block number of the last complete or observed cycle.',
+    ['chain_id'],
   );
 
   readonly #reportBlockTimestamp = this.#gauge(
     `${DAEMON}report_block_timestamp_seconds`,
     'Unix time of the report block of the last complete or observed cycle.',
+    ['chain_id'],
   );
 
   readonly #restarts = this.#counter(
@@ -183,6 +205,12 @@ export class Metrics {
     `${DAEMON}risk_decisions_total`,
     'Suspect and flag actions required by screening.',
     ['action'],
+  );
+
+  readonly #riskDecision = this.#gauge(
+    `${DAEMON}risk_decision_timestamp_seconds`,
+    'Unix time the receiver last accepted a suspect or flag decision for a deposit, for the last deposits only.',
+    ['action', 'chain_id', 'market_id', 'borrower', 'transaction_hash', 'log_index'],
   );
 
   readonly #skippedTargets = this.#counter(
@@ -268,6 +296,18 @@ export class Metrics {
     "Total duration of the daemon's posts to this receiver since the daemon started. A running total: read it with increase().",
   );
 
+  readonly #delegateBalance = this.#gauge(
+    `${DAEMON}delegate_balance_wei`,
+    'Balance of the delegate in wei, as the receiver last read it from an RPC endpoint.',
+    ['delegate'],
+  );
+
+  readonly #delegateBalanceReadAt = this.#gauge(
+    `${DAEMON}delegate_balance_timestamp_seconds`,
+    "Unix time of the receiver's last read of the delegate's balance.",
+    ['delegate'],
+  );
+
   readonly #build = this.#gauge(`${MONITOR}build_info`, 'Version, branch and commit of the receiver; 1.', [
     'version',
     'branch',
@@ -294,8 +334,18 @@ export class Metrics {
     this.#chainId = identity.chainId;
     this.#info.set({ mode: identity.mode, guardian: identity.guardian, chain_id: identity.chainId }, 1);
     this.#build.set({ version: build.version, branch: build.branch, commit: build.commit }, 1);
+    // Each series of a closed label set starts at 0, so increase() reads 0 rather than nothing after a restart.
     for (const outcome of OUTCOME_LABELS) {
       this.#cycles.inc({ outcome }, 0);
+    }
+    for (const level of LOG_LEVELS) {
+      this.#records.inc({ level }, 0);
+    }
+    for (const result of ANCHOR_RESULTS) {
+      this.#anchors.inc({ result }, 0);
+    }
+    for (const action of ['suspect', 'flag'] as const satisfies readonly RiskAction[]) {
+      this.#decisions.inc({ action }, 0);
     }
     this.#ready.set(0);
     collectDefaultMetrics({ register: this.#registry });
@@ -336,7 +386,7 @@ export class Metrics {
       return;
     }
     this.#cycleDuration.observe({ outcome }, toSeconds(span.durationMs));
-    this.#lastDuration.set(toSeconds(span.durationMs));
+    this.#lastDuration.set({ chain_id: this.#chainId }, toSeconds(span.durationMs));
     this.#lastCycle.set({ outcome }, toSeconds(span.finishedAtMs));
   }
 
@@ -344,9 +394,10 @@ export class Metrics {
     this.#lastProgress.set(toSeconds(acceptedAtMs));
   }
 
+  /** The label keeps both series absent until the first report block, where a gauge without labels shows 0. */
   setReportBlock(block: Block): void {
-    this.#reportBlockNumber.set(block.number);
-    this.#reportBlockTimestamp.set(block.timestamp);
+    this.#reportBlockNumber.set({ chain_id: this.#chainId }, block.number);
+    this.#reportBlockTimestamp.set({ chain_id: this.#chainId }, block.timestamp);
   }
 
   countRestart(reason: string): void {
@@ -373,6 +424,22 @@ export class Metrics {
     this.#anchors.inc({ result });
     if (result === 'suspect' || result === 'flag') {
       this.#decisions.inc({ action: result });
+    }
+  }
+
+  /** The deposits the receiver remembers, as they stand; the reset drops the series of a forgotten deposit. */
+  setRiskDecisions(decisions: Iterable<RiskDecision>): void {
+    this.#riskDecision.reset();
+    for (const decision of decisions) {
+      const labels = {
+        action: decision.action,
+        chain_id: this.#chainId,
+        market_id: decision.marketId,
+        borrower: decision.borrower,
+        transaction_hash: decision.transactionHash,
+        log_index: String(decision.logIndex),
+      };
+      this.#riskDecision.set(labels, toSeconds(decision.decidedAtMs));
     }
   }
 
@@ -414,6 +481,18 @@ export class Metrics {
       this.#posts.set({ response_code: responseCode }, posts);
     }
     this.#postSeconds.set(toSeconds(totals.durationMs));
+  }
+
+  /**
+   * The label keeps both series absent until the first read, where a gauge without labels would show a
+   * balance of zero. The reset drops the series of a rotated delegate. A gauge is a double, exact to 2^53
+   * wei and to one part in 2^53 above that.
+   */
+  setDelegateBalance(delegate: string, balanceWei: bigint, readAtMs: number): void {
+    this.#delegateBalance.reset();
+    this.#delegateBalanceReadAt.reset();
+    this.#delegateBalance.set({ delegate }, Number(balanceWei));
+    this.#delegateBalanceReadAt.set({ delegate }, toSeconds(readAtMs));
   }
 
   #counter<Label extends string = never>(

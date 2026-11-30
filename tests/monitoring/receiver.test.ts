@@ -20,6 +20,8 @@ const DAEMON = 'lido_lend_guardian_daemon_';
 
 const OUTCOME_LABELS = ['complete', 'observed', 'no-change', 'stale', 'incomplete', 'failed'];
 
+const CHAIN = { chain_id: '560048' };
+
 const RPC_LABELS = { network: 'ethereum', layer: 'el', chain_id: '560048', provider: 'rpc-1' };
 
 /** A finished RPC request of a quarter second, as the daemon posts it. */
@@ -52,7 +54,7 @@ test('cycle outcomes map to the previous daemon labels with source times and dur
   }
   await expectSample(metrics, `${DAEMON}last_cycle_timestamp_seconds`, { outcome: 'complete' }, 22);
   await expectSample(metrics, `${DAEMON}last_cycle_timestamp_seconds`, { outcome: 'failed' }, 4);
-  await expectSample(metrics, `${DAEMON}last_cycle_duration_seconds`, {}, 3);
+  await expectSample(metrics, `${DAEMON}last_cycle_duration_seconds`, CHAIN, 3);
   await expectSample(metrics, `${DAEMON}cycle_duration_seconds_count`, { outcome: 'stale' }, 1);
   await expectSample(metrics, `${DAEMON}cycle_restarts_total`, { reason: 'report-block-reorged' }, 1);
 });
@@ -64,6 +66,7 @@ test('a cycle end without both times counts, and records no time or duration', a
   assert.equal(sample(exposition, `${DAEMON}cycles_total`, { outcome: 'no-change' }), 1);
   assert.equal(sample(exposition, `${DAEMON}cycle_duration_seconds_count`, { outcome: 'no-change' }), undefined);
   assert.equal(sample(exposition, `${DAEMON}last_cycle_timestamp_seconds`, { outcome: 'no-change' }), undefined);
+  assert.doesNotMatch(exposition, /^lido_lend_guardian_daemon_last_cycle_duration_seconds[ {]/m);
 });
 
 test('the report block follows an attested cycle and an observed cycle through its reconstruction', async () => {
@@ -71,16 +74,16 @@ test('the report block follows an attested cycle and an observed cycle through i
   receiver.receive(
     parsePosted(cycleFinished({ kind: 'attested', previousHeartbeatBlock: BLOCK, heartbeat: HASH, digest: HASH })),
   );
-  await expectSample(metrics, `${DAEMON}report_block_number`, {}, 100);
-  await expectSample(metrics, `${DAEMON}report_block_timestamp_seconds`, {}, 1_700_000_000);
+  await expectSample(metrics, `${DAEMON}report_block_number`, CHAIN, 100);
+  await expectSample(metrics, `${DAEMON}report_block_timestamp_seconds`, CHAIN, 1_700_000_000);
   const later = { ...BLOCK, number: 150, timestamp: 1_700_000_600 };
   receiver.receive(
     parsePosted({ event: 'cycle.reconstructed', cycleId: 'c9', reportBlock: later, positions: 1, anchors: [] }),
   );
   receiver.receive(observedCycle('c9'));
-  await expectSample(metrics, `${DAEMON}report_block_number`, {}, 150);
+  await expectSample(metrics, `${DAEMON}report_block_number`, CHAIN, 150);
   receiver.receive(parsePosted(cycleFinished({ kind: 'stale', reason: 'report-block-aged-out' }, 'c10')));
-  await expectSample(metrics, `${DAEMON}report_block_number`, {}, 150);
+  await expectSample(metrics, `${DAEMON}report_block_number`, CHAIN, 150);
 });
 
 test('a failed cycle forgets the report block of its reconstruction', async () => {
@@ -91,8 +94,23 @@ test('a failed cycle forgets the report block of its reconstruction', async () =
   );
   receiver.receive(parsePosted({ event: 'cycle.failed', cycleId: 'c9', startedAt: 1, finishedAt: 2, error: 'e' }));
   receiver.receive(observedCycle('c9'));
-  // The gauge keeps its initial 0: the observed cycle found no block to report.
-  assert.equal(sample(await metrics.render(), `${DAEMON}report_block_number`), 0);
+  // The observed cycle found no block to report, so the series stays absent rather than 0.
+  const exposition = await metrics.render();
+  assert.doesNotMatch(exposition, /^lido_lend_guardian_daemon_report_block_(number|timestamp_seconds)[ {]/m);
+});
+
+test('the closed label sets of the level, anchor and decision counters start at 0', async () => {
+  const { metrics } = fixture();
+  const exposition = await metrics.render();
+  for (const level of ['info', 'warn', 'error']) {
+    assert.equal(sample(exposition, `${DAEMON}log_records_total`, { level }), 0);
+  }
+  for (const result of ['none', 'suspect', 'flag', 'incomplete']) {
+    assert.equal(sample(exposition, `${DAEMON}anchors_screened_total`, { result }), 0);
+  }
+  for (const action of ['suspect', 'flag']) {
+    assert.equal(sample(exposition, `${DAEMON}risk_decisions_total`, { action }), 0);
+  }
 });
 
 for (const outcome of [{ kind: 'unheard-of' }, 'text']) {
@@ -194,6 +212,51 @@ test('screened anchors count by result and the required actions and withheld tar
   await expectSample(metrics, `${DAEMON}risk_decisions_total`, { action: 'suspect' }, 1);
   await expectSample(metrics, `${DAEMON}risk_decisions_total`, { action: 'flag' }, 1);
   await expectSample(metrics, `${DAEMON}screening_skipped_targets_total`, {}, 1);
+});
+
+/** A `cycle.screened` whose anchors each require the given report, as a daemon of any version may post it. */
+function screenedDeposits(deposits: readonly (readonly [action: string, transactionHash: string])[]) {
+  const results = deposits.map(([action, transactionHash]) => ({
+    anchor: { core: ADDRESS, blockHash: HASH, transactionHash, logIndex: 1, marketId: HASH, borrower: ADDRESS },
+    result: { status: 'judged', requiresSuspect: true, requiresFlag: action === 'flag' },
+  }));
+  return parseEvent({ event: 'cycle.screened', cycleId: 'c1', results, skipped: [], suspects: [], flags: [] });
+}
+
+test('a deposit that requires a report keeps one series with its market, borrower and transaction', async () => {
+  const { receiver, metrics, clock } = fixture();
+  const name = `${DAEMON}risk_decision_timestamp_seconds`;
+  const deposit = { chain_id: '560048', market_id: HASH, borrower: ADDRESS, transaction_hash: HASH, log_index: '1' };
+  const other = `0x${'12'.repeat(32)}`;
+
+  receiver.receive(
+    screenedDeposits([
+      ['suspect', HASH],
+      ['flag', other],
+      ['suspect', 'not-a-hash'],
+    ]),
+  );
+  await expectSample(metrics, name, { ...deposit, action: 'suspect' }, 1000);
+  await expectSample(metrics, name, { ...deposit, action: 'flag', transaction_hash: other }, 1000);
+  await expectSample(metrics, `${DAEMON}risk_decisions_total`, { action: 'suspect' }, 2);
+  assert.equal((await metrics.render()).includes('not-a-hash'), false);
+
+  clock.now = 2_000_000;
+  receiver.receive(screenedDeposits([['flag', HASH]]));
+  await expectSample(metrics, name, { ...deposit, action: 'flag' }, 2000);
+  assert.equal(sample(await metrics.render(), name, { ...deposit, action: 'suspect' }), undefined);
+});
+
+test('the series of risk decisions stay bounded: the oldest deposit goes first', async () => {
+  const { receiver, metrics } = fixture();
+  const name = `${DAEMON}risk_decision_timestamp_seconds`;
+  const hashes = Array.from({ length: 65 }, (_, index) => `0x${index.toString(16).padStart(64, '0')}`);
+  receiver.receive(screenedDeposits(hashes.map((hash) => ['suspect', hash] as const)));
+  const exposition = await metrics.render();
+  const series = exposition.split('\n').filter((line) => line.startsWith(`${name}{`));
+  assert.equal(series.length, 64);
+  assert.equal(exposition.includes(hashes[0] ?? ''), false);
+  assert.equal(exposition.includes(hashes[64] ?? ''), true);
 });
 
 test('RPC requests feed the policy metrics with bounded labels and the configured chain', async () => {
