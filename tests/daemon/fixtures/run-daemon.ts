@@ -83,9 +83,23 @@ mock.module('node:http', {
   },
 });
 
+// Hold the current operation past the shutdown deadline. Only a clean exit by the daemon passes.
+function terminateDuring(phase: string): Promise<never> {
+  process.stdout.write(`Sending SIGTERM during ${phase}\n`);
+  process.kill(process.pid, 'SIGTERM');
+  return new Promise(() => setTimeout(() => process.exit(2), 5_000));
+}
+
 // The daemon waits minutes between attempts; the scripted runs do not.
 mock.module('node:timers/promises', {
-  namedExports: { setTimeout: () => new Promise((resolve) => setImmediate(resolve)) },
+  namedExports: {
+    setTimeout: () => {
+      if (scenario === 'sigterm-idle' && forwardedEvents.has('cycle.finished')) {
+        return terminateDuring('cycle interval');
+      }
+      return new Promise((resolve) => setImmediate(resolve));
+    },
+  },
 });
 
 function finish(): void {
@@ -179,6 +193,9 @@ globalThis.fetch = async (input, init) => {
   const body: unknown = JSON.parse(init.body);
   assert.ok(typeof body === 'object' && body !== null);
   if (url === process.env.SCREENING_URL) {
+    if (scenario === 'sigterm-screening') {
+      return terminateDuring('screening');
+    }
     return screen(body);
   }
   if (url === process.env.EVENTS_URL) {

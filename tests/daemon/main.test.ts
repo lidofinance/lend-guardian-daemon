@@ -37,17 +37,17 @@ const CONFIGURATION = {
   SIGNER_KEY: 'must-not-be-read',
 };
 
-/** A signal cycle whose broadcast fails. */
-type SignalScenario = 'failed-send';
+/** Scenarios that need the scripted signing delegate. */
+type SignalScenario = 'failed-send' | 'sigterm-screening';
 
 /** The delegate's key; the scripted registry names its address as the Guardian's delegate. */
 const SIGNAL = { MODE: 'signal', SIGNER_KEY: padHex('0x02', { size: 32 }) };
 
 function runDaemon(
-  scenario: 'observe' | 'rpc-error' | 'busy-port' | SignalScenario,
+  scenario: 'observe' | 'rpc-error' | 'busy-port' | 'sigterm-idle' | SignalScenario,
   settings: Record<string, string> = {},
 ) {
-  const isSignal = scenario === 'failed-send';
+  const isSignal = scenario === 'failed-send' || scenario === 'sigterm-screening';
   return spawnSync(
     process.execPath,
     ['--experimental-test-module-mocks', 'tests/daemon/fixtures/run-daemon.ts', scenario],
@@ -82,6 +82,22 @@ test('an observe cycle screens over HTTP, prints its events and forwards every e
     /^\{"event":"screening\.requestFinished","anchors":1,"judged":1,"incomplete":0,"startedAt":\d+,"finishedAt":\d+,"httpStatus":200\}$/m,
   );
   assert.match(child.stdout, /^Health: 200$/m);
+});
+
+test('SIGTERM exits cleanly during the interval without starting another cycle', () => {
+  const child = runDaemon('sigterm-idle');
+  assert.equal(child.error, undefined);
+  assert.match(child.stdout, /^Sending SIGTERM during cycle interval$/m);
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.match(/"event":"cycle\.started"/g)?.length, 1);
+});
+
+test('SIGTERM exits cleanly while a signing cycle is waiting for screening', () => {
+  const child = runDaemon('sigterm-screening');
+  assert.equal(child.error, undefined);
+  assert.match(child.stdout, /^Sending SIGTERM during screening$/m);
+  assert.equal(child.status, 0, child.stderr);
+  assert.doesNotMatch(child.stdout, /"event":"cycle\.screened"/);
 });
 
 test('an RPC error reaches the log and the receiver without the endpoint URL', () => {
