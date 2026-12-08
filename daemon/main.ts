@@ -341,6 +341,8 @@ function printFailure(error: unknown, secrets: Secrets): void {
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  // As container PID 1, handle termination explicitly. The next signal cycle reconciles any pending nonce.
+  process.once('SIGTERM', () => process.exit(0));
   // A failure to read the secrets ends the process as Node prints it, and its error names the variable, never the value.
   const secrets = Secrets.read(GUARDIAN_SECRET_NAMES, process.env);
   try {

@@ -159,7 +159,7 @@ The fields of the SDK events are defined by `SdkEvent` in [`src/events.ts`](../s
 
 - **Events are sent once, without delivery guarantees.** The daemon posts every event to `EVENTS_URL` in a separate request as it happens. It acts on the answer only by counting it, does not retry, queue or batch, and abandons a request that has no answer within `FORWARD_TIMEOUT_MS`. An event is lost while the receiver is down, overloaded or restarting, and when the daemon exits with requests in flight. The receiver must keep up with the daemon's rate and answer at once, for example by queueing each request before processing it. Every physical RPC request produces two events, so one cycle can send thousands. The daemon counts its posts, and the totals in `daemon.forwardsCounted` include the posts the receiver lost.
 - **Neither connection is authenticated.** The daemon sends no credentials to the screening service or the receiver, so keep both on a private network. The screening service's answers decide the reports, so reach it over HTTPS unless it runs on the same private network.
-- **A stop ends the cycle where it is.** The daemon handles no signals, so stopping the container ends a cycle at once, possibly with a transaction pending. The next signal cycle clears the signer's pending nonces before it starts.
+- **A stop ends the cycle where it is.** On `SIGTERM` the daemon exits with status 0, including when it runs as PID 1. It interrupts the current cycle or the wait between cycles. A transaction already submitted can still be mined. The next signal cycle clears the signer's pending nonces before it starts.
 
 ## Verification
 
