@@ -104,23 +104,18 @@ export class BaseRpcProvider implements RpcProvider {
   /**
    * Static inclusive ranges; the consumer can stop a backward walk as soon as it has evidence. A range
    * whose read fails is read again in halves, down to one block, because a provider's log limit or the
-   * transport's response limit refuses a range that holds too many logs. The rest of that static range is
-   * then read at the size that worked, since the blocks next to a dense one are usually as dense, and the
-   * next static range is tried whole again. A block that fails alone propagates its error.
+   * transport's response limit refuses a range that holds too many logs. Each half is tried whole, so only
+   * the parts around a dense block are read in small ranges. A block that fails alone propagates its error.
    */
   async *logBatches(filter: LogFilter, direction: 'forward' | 'backward'): AsyncGenerator<ChainLog[]> {
-    // Ranges still to read, the next one last, each with the size of its next read: the whole range until a
-    // read fails, then half the failed size for the rest of the range.
-    const pending = [...this.#blockRanges(filter.fromBlock, filter.toBlock, direction)]
-      .reverse()
-      .map(([from, to]) => ({ from, to, size: to - from + 1 }));
+    // Ranges still to read, the next one last, so the halves of a failed range keep the traversal order.
+    const pending = [...this.#blockRanges(filter.fromBlock, filter.toBlock, direction)].reverse();
     while (true) {
       const range = pending.pop();
       if (range === undefined) {
         return;
       }
-      const from = direction === 'forward' ? range.from : Math.max(range.from, range.to - range.size + 1);
-      const to = direction === 'forward' ? Math.min(range.to, range.from + range.size - 1) : range.to;
+      const [from, to] = range;
       let logs: ChainLog[];
       try {
         logs = await this.#rangeLogs(filter, from, to);
@@ -128,14 +123,13 @@ export class BaseRpcProvider implements RpcProvider {
         if (from === to) {
           throw error;
         }
-        pending.push({ ...range, size: Math.ceil((to - from + 1) / 2) });
+        const middle = from + Math.floor((to - from) / 2);
+        const lowerHalf: [number, number] = [from, middle];
+        const upperHalf: [number, number] = [middle + 1, to];
+        pending.push(...(direction === 'forward' ? [upperHalf, lowerHalf] : [lowerHalf, upperHalf]));
         continue;
       }
       yield logs;
-      const unread = direction === 'forward' ? { ...range, from: to + 1 } : { ...range, to: from - 1 };
-      if (unread.from <= unread.to) {
-        pending.push(unread);
-      }
     }
   }
 

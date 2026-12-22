@@ -99,11 +99,18 @@ interface TargetSupply {
   readonly controller: Address;
 }
 
-/** A position whose activation is due and requires coverage, with the newest event read for it so far. */
+/** A position whose activation requires coverage, due or not, with the newest event read for it so far. */
 interface Candidate {
   readonly key: PositionKey;
   readonly newestEvent: LifecycleLog;
 }
+
+/**
+ * What discovery keeps for the next attempt ends this many blocks below the report block, so the next attempt
+ * reads the newest blocks again. An endpoint can answer for them without an error and still be wrong: it may
+ * not have all their logs yet, or it may return logs of a branch that the chain then drops.
+ */
+const REREAD_BLOCKS = 256;
 
 const LIFECYCLE_TOPICS = [
   toEventSelector(getAbiItem({ abi: MARKET_CONTROLLER_ABI, name: 'CollateralDusted' })),
@@ -143,20 +150,21 @@ export class Markets {
    * Discover every position that may require screening under Appendix B, `concurrency` supplies or
    * controllers at a time. The window is read forwards a piece of supplies at a time, with the controllers'
    * events since the previous piece, so memory holds a piece of logs and the candidates, not the window.
+   * The reads start where `kept` ends and add to it what they find, except in the newest `REREAD_BLOCKS`, so a
+   * later discovery can go on from it, also when this one fails.
    */
   async discoverCandidatePositions(
     plan: ScanPlan,
     targetRegistry: Address,
     concurrency: number,
+    kept = new CandidatePositions(plan.discoveryRange.from.number),
   ): Promise<DiscoveredPosition[]> {
     const window = plan.discoveryRange;
-    const candidates = new CandidatePositions();
-    // Controller events are read without gaps, so no event of a candidate is missed.
-    let firstUnreadBlock = window.from.number;
+    let candidates = kept;
     const supplyFilter = {
       address: this.#core,
       topics: SUPPLY_COLLATERAL_TOPICS,
-      fromBlock: window.from.number,
+      fromBlock: candidates.firstUnreadBlock,
       toBlock: window.to.number,
     };
     for await (const supplyLogs of this.#rpc.logBatches(supplyFilter, 'forward')) {
@@ -166,15 +174,21 @@ export class Markets {
       }
       const lastSupplyBlock = supplyLogs.reduce(
         (last, log) => Math.max(last, Number(log.blockNumber)),
-        firstUnreadBlock,
+        candidates.firstUnreadBlock,
       );
+      if (candidates === kept && lastSupplyBlock > window.to.number - REREAD_BLOCKS) {
+        candidates = candidates.copy();
+      }
       const targetSupplies = await this.#filterTargetSupplies(supplies, targetRegistry, window.to.hash, concurrency);
-      const blocksToRead = { fromBlock: firstUnreadBlock, toBlock: lastSupplyBlock };
+      const blocksToRead = { fromBlock: candidates.firstUnreadBlock, toBlock: lastSupplyBlock };
       await this.#pairSuppliesAndApplyEvents(plan, candidates, targetSupplies, blocksToRead, concurrency);
-      firstUnreadBlock = lastSupplyBlock + 1;
+      candidates.firstUnreadBlock = lastSupplyBlock + 1;
     }
-    // Events after the last supply can still withdraw, activate or extend a candidate.
-    const blocksAfterLastSupply = { fromBlock: firstUnreadBlock, toBlock: window.to.number };
+    // Events after the last supply can still withdraw, activate or extend a candidate. They reach the newest blocks.
+    if (candidates === kept) {
+      candidates = candidates.copy();
+    }
+    const blocksAfterLastSupply = { fromBlock: candidates.firstUnreadBlock, toBlock: window.to.number };
     await this.#applyCandidateEvents(candidates, blocksAfterLastSupply, concurrency);
 
     // [Scan phase 3](../../docs/guardian-specification.md#scan-cycle) discards a position that is not base-due at
@@ -455,7 +469,8 @@ export class Markets {
 
   /**
    * Pair each unpaired supply whose event is among `events`, with the checks of `activationBefore`, and add
-   * the positions whose activation is due and not covered by the previous heartbeat to the candidates.
+   * the positions whose activation is not covered by the previous heartbeat to the candidates. One that is
+   * not due yet is kept too: it can be due at the report block of a discovery that goes on from this one.
    */
   #pairSupplies(
     plan: ScanPlan,
@@ -484,9 +499,6 @@ export class Markets {
         continue;
       }
       const deadline = activation.position.activatingStart + activation.position.activatingDelay;
-      if (deadline > plan.discoveryRange.to.timestamp) {
-        continue;
-      }
       if (!this.#requiresCurrentCoverage(plan.previousHeartbeatBlock, activation.blockNumber, deadline)) {
         continue;
       }
@@ -751,13 +763,27 @@ export class Markets {
 }
 
 /**
- * The candidates of one discovery call: every position whose activation is due and requires coverage,
- * with the position its latest event read so far left.
+ * The candidates of a discovery: every position whose activation requires coverage, due or not, with the
+ * position its latest event read so far left. A later discovery with the same previous heartbeat and window
+ * start can go on with them: events of a piece that was only partly read are read and applied again.
  */
-class CandidatePositions {
+export class CandidatePositions {
   readonly #candidatesById = new Map<string, Candidate>();
 
-  /** Add a position with the activation that made it due; a position already added keeps its record. */
+  /** All supplies and all events of the candidates' controllers before this block are applied. */
+  firstUnreadBlock: number;
+
+  constructor(firstUnreadBlock: number) {
+    this.firstUnreadBlock = firstUnreadBlock;
+  }
+
+  copy(): CandidatePositions {
+    const copy = new CandidatePositions(this.firstUnreadBlock);
+    this.#candidatesById.forEach((candidate, id) => copy.#candidatesById.set(id, candidate));
+    return copy;
+  }
+
+  /** Add a position with its activation; a position already added keeps its record. */
   add(key: PositionKey, activation: Activation): void {
     const id = `${key.controller}:${key.marketId}:${key.borrower}`;
     if (!this.#candidatesById.has(id)) {

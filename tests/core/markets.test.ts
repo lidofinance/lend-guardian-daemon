@@ -8,7 +8,7 @@ import { BaseRpcProvider } from '../../src/chain/base-rpc-provider.ts';
 import type { ChainLog, LogFilter } from '../../src/chain/rpc.ts';
 import type { Address } from '../../src/common/types.ts';
 import { decodeLogs } from '../../src/contracts/decode-logs.ts';
-import { Markets } from '../../src/contracts/markets.ts';
+import { CandidatePositions, Markets } from '../../src/contracts/markets.ts';
 import type { ScanPlan } from '../../src/core/outcomes.ts';
 import { blockAt, BORROWER, CONTROLLER, CORE, MARKET, REGISTRY } from './fake-node.ts';
 
@@ -177,13 +177,27 @@ const PLAN: ScanPlan = {
   discoveryRange: WINDOW,
 };
 
+const SECOND_MARKET = padHex('0x03', { size: 32 });
+
+const SECOND_CONTROLLER = padHex('0xd1', { size: 20 });
+
+const CONTROLLER_BY_MARKET = new Map<unknown, Address>([
+  [MARKET, CONTROLLER],
+  [SECOND_MARKET, SECOND_CONTROLLER],
+]);
+
 /**
- * A node where `MARKET` has `CONTROLLER`, which reports to `REGISTRY`, and any other market has no
- * controller. The window's supplies arrive in `batches`; a read of the controller's events returns those
- * in its range as one piece and is recorded.
+ * A node where `MARKET` and `SECOND_MARKET` have controllers that report to `REGISTRY`, and any other market
+ * has no controller. The supplies arrive in `batches`, each without those outside the range asked for; a read of a
+ * controller's events returns those in its range as one piece. Both kinds of read are recorded.
  */
 class DiscoveryProvider extends BaseRpcProvider {
+  readonly supplyReads: LogFilter[] = [];
+
   readonly controllerReads: LogFilter[] = [];
+
+  /** The read of the controller's events, counted from one, that fails after it returned its events. */
+  failingControllerRead: number | undefined;
 
   readonly #batches: ChainLog[][];
 
@@ -203,21 +217,26 @@ class DiscoveryProvider extends BaseRpcProvider {
       return Promise.resolve(encodeAbiParameters([{ type: 'address' }], [REGISTRY]));
     }
     const { args } = decodeFunctionData({ abi: CORE_ABI, data });
-    const controller = args[0] === MARKET ? CONTROLLER : zeroAddress;
+    const controller = CONTROLLER_BY_MARKET.get(args[0]) ?? zeroAddress;
     return Promise.resolve(encodeAbiParameters([{ type: 'address' }], [controller]));
   }
 
   override async *logBatches(filter: LogFilter): AsyncGenerator<ChainLog[]> {
+    const isInRange = (log: ChainLog): boolean =>
+      log.blockNumber >= filter.fromBlock && log.blockNumber <= filter.toBlock;
     if (filter.address.toLowerCase() === CORE.toLowerCase()) {
+      this.supplyReads.push(filter);
       for (const batch of this.#batches) {
-        yield await Promise.resolve(batch);
+        yield await Promise.resolve(batch.filter(isInRange));
       }
       return;
     }
     this.controllerReads.push(filter);
-    yield await Promise.resolve(
-      this.#events.filter((log) => log.blockNumber >= filter.fromBlock && log.blockNumber <= filter.toBlock),
-    );
+    const ofController = this.#events.filter((log) => log.address.toLowerCase() === filter.address.toLowerCase());
+    yield await Promise.resolve(ofController.filter(isInRange));
+    if (this.controllerReads.length === this.failingControllerRead) {
+      throw new Error('the endpoint is down');
+    }
   }
 }
 
@@ -318,4 +337,136 @@ test('a supply without any controller event before it stops discovery', async ()
   await assert.rejects(markets.discoverCandidatePositions(PLAN, REGISTRY, 8), {
     reason: 'supply-without-controller-event',
   });
+});
+
+/** `log` moved to `blockNumber`, in the transaction that `blockNumber` gives both a supply and its event. */
+function movedTo(blockNumber: number, log: ChainLog): ChainLog {
+  const block = blockAt(blockNumber);
+  return {
+    ...log,
+    blockHash: block.hash,
+    blockNumber: BigInt(blockNumber),
+    transactionHash: blockAt(500_000 + blockNumber).hash,
+  };
+}
+
+/** An activation of `BORROWER` at `blockNumber` that leaves `activating` due `delay` seconds after block 100,000. */
+function activatingAt(blockNumber: number, amount: bigint, activating: bigint, delay: number): ChainLog {
+  return movedTo(blockNumber, {
+    ...CLASSIFICATION,
+    data: encodeAbiParameters(
+      [{ type: 'uint256' }, { type: 'uint128' }, { type: 'uint128' }, { type: 'uint40' }, { type: 'uint32' }],
+      [amount, 0n, activating, BLOCK.timestamp, delay],
+    ),
+  });
+}
+
+const newCandidates = (): CandidatePositions => new CandidatePositions(WINDOW.from.number);
+
+/** The blocks of the newest events that a discovery over `plan` going on from `kept` returns. */
+async function discover(provider: DiscoveryProvider, plan: ScanPlan, kept: CandidatePositions): Promise<number[]> {
+  const markets = new Markets(provider, { address: CORE, deploymentBlock: 1_000 });
+  const positions = await markets.discoverCandidatePositions(plan, REGISTRY, 8, kept);
+  return positions.map(({ newestEvent }) => newestEvent.blockNumber);
+}
+
+test('discovery keeps candidates through the last piece that ends 256 blocks or more below the report block', async () => {
+  // The report block is 101,000. The withdrawal at 100,900 is not applied to what is kept.
+  const cases: { pieces: number[][]; firstUnreadBlock: number; candidates: number }[] = [
+    { pieces: [[100_000], []], firstUnreadBlock: 100_001, candidates: 1 },
+    { pieces: [[100_744], [100_745]], firstUnreadBlock: 100_745, candidates: 1 },
+    { pieces: [[100_744, 100_745]], firstUnreadBlock: WINDOW.from.number, candidates: 0 },
+  ];
+  for (const { pieces, firstUnreadBlock, candidates } of cases) {
+    const provider = new DiscoveryProvider(
+      pieces.map((blocks) => blocks.map((blockNumber) => movedTo(blockNumber, SUPPLY_EVENT))),
+      [...pieces.flat().map((blockNumber) => movedTo(blockNumber, CLASSIFICATION)), drainedAt(100_900)],
+    );
+    const kept = newCandidates();
+    assert.deepEqual(await discover(provider, PLAN, kept), []);
+    assert.deepEqual([kept.firstUnreadBlock, kept.list().length], [firstUnreadBlock, candidates]);
+  }
+});
+
+const LATER_PLAN: ScanPlan = { ...PLAN, discoveryRange: { from: WINDOW.from, to: blockAt(101_300) } };
+
+/** What follows a supply at block 100,000 that an earlier discovery kept; the lot starts there. */
+const LATER_CHANGES: readonly {
+  readonly change: string;
+  readonly events: ChainLog[];
+  readonly supplies?: ChainLog[];
+  readonly newestEvents: number[];
+}[] = [
+  // Block 101,000 is 12,000 seconds after the lot started, block 101,300 is 15,600.
+  { change: 'a lot comes due', events: [activatingAt(100_000, 5n, 5n, 13_000)], newestEvents: [100_000] },
+  { change: 'a lot stays undue', events: [activatingAt(100_000, 5n, 5n, 16_000)], newestEvents: [] },
+  {
+    change: 'a top-up',
+    events: [activatingAt(100_000, 5n, 5n, 60), activatingAt(100_900, 3n, 8n, 60)],
+    supplies: [movedTo(100_900, SUPPLY_EVENT)],
+    newestEvents: [100_900],
+  },
+];
+
+for (const { change, events, supplies = [], newestEvents } of LATER_CHANGES) {
+  test(`a discovery that goes on from an earlier one reads only later blocks and finds the change: ${change}`, async () => {
+    const provider = new DiscoveryProvider([[movedTo(100_000, SUPPLY_EVENT)], supplies], events);
+    const kept = newCandidates();
+    await discover(provider, PLAN, kept);
+    provider.supplyReads.length = 0;
+    provider.controllerReads.length = 0;
+
+    assert.deepEqual(await discover(provider, LATER_PLAN, kept), newestEvents);
+
+    assert.deepEqual([provider.supplyReads[0]?.fromBlock, provider.controllerReads[0]?.fromBlock], [100_001, 100_001]);
+  });
+}
+
+test('a discovery after one that failed within a piece reads that piece again', async () => {
+  const provider = new DiscoveryProvider(
+    [[movedTo(100_000, SUPPLY_EVENT)], [movedTo(100_500, SUPPLY_EVENT)]],
+    [activatingAt(100_000, 5n, 5n, 60), drainedAt(100_300), activatingAt(100_500, 3n, 3n, 60)],
+  );
+  const kept = newCandidates();
+  provider.failingControllerRead = 2;
+  await assert.rejects(discover(provider, PLAN, kept), /the endpoint is down/);
+  provider.failingControllerRead = undefined;
+
+  assert.deepEqual(await discover(provider, LATER_PLAN, kept), [100_500]);
+
+  assert.equal(provider.supplyReads.at(-1)?.fromBlock, 100_001);
+});
+
+test('discovery reads the events of every controller that has a candidate, with each piece and after the last one', async () => {
+  const supplyIn = (marketId: Hex, blockNumber: number): ChainLog =>
+    movedTo(blockNumber, {
+      ...SUPPLY_EVENT,
+      topics: [
+        toEventSelector(getAbiItem({ abi: SUPPLY_COLLATERAL_ABI, name: 'SupplyCollateral' })),
+        marketId,
+        pad(BORROWER),
+        pad(BORROWER),
+      ],
+    });
+  const marketWithoutController = padHex('0x02', { size: 32 });
+  const provider = new DiscoveryProvider(
+    [[supplyIn(MARKET, 100_000), supplyIn(SECOND_MARKET, 100_100)], [supplyIn(marketWithoutController, 100_600)]],
+    [
+      movedTo(100_000, CLASSIFICATION),
+      { ...movedTo(100_100, CLASSIFICATION), address: SECOND_CONTROLLER },
+      { ...activatingAt(100_900, 1n, 6n, 60), address: SECOND_CONTROLLER },
+    ],
+  );
+
+  // The same borrower has a lot in both markets.
+  assert.deepEqual(await discover(provider, PLAN, newCandidates()), [100_000, 100_900]);
+
+  assert.deepEqual(
+    provider.controllerReads.map(({ address, fromBlock, toBlock }) => [address.toLowerCase(), fromBlock, toBlock]),
+    [
+      [WINDOW.from.number, 100_100],
+      [100_101, 100_600],
+      [100_601, WINDOW.to.number],
+    ].flatMap((range) => [CONTROLLER, SECOND_CONTROLLER].map((controller) => [controller.toLowerCase(), ...range])),
+  );
 });

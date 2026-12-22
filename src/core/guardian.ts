@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isAddress, isAddressEqual, zeroAddress } from 'viem';
-import { Markets } from '../contracts/markets.ts';
+import { CandidatePositions, Markets } from '../contracts/markets.ts';
 import { GuardianSignals } from '../contracts/guardian-signals.ts';
 import type { PreviousHeartbeatEvidence } from '../contracts/guardian-signals.ts';
 import { BroadcastFailure, replacementFee } from '../chain/rpc.ts';
@@ -155,6 +155,12 @@ interface SentReport {
   readonly receipt: ReceiptRef;
 }
 
+/** The candidates of a discovery that later cycles go on with, and what the last attempt read them for. */
+interface KeptDiscovery extends Pick<Work, 'previousHeartbeatBlock' | 'reportBlock'> {
+  readonly windowStart: BlockRef;
+  readonly candidates: CandidatePositions;
+}
+
 /** Fixed gas for an EOA self-transfer with no calldata. */
 const CANCELLATION_GAS = 21_000n;
 
@@ -170,6 +176,8 @@ export class Guardian {
   #isWriting = false;
 
   #activeCycle: CycleContext | undefined;
+
+  #keptDiscovery: KeptDiscovery | undefined;
 
   // ─── The cycle: one attempt is these five calls, and the caller owns the loop between them.
 
@@ -194,6 +202,9 @@ export class Guardian {
    * scheduling and recovery between calls; observe mode returns the screened result without writes.
    * A plan that can no longer be attested once the work is reconstructed is stale before screening.
    * Pass a stale or incomplete outcome's `work` as `earlierWork` to the next attempt, which reuses what it reconstructed.
+   * After an attempt that ended with `report-block-aged-out` or with an error other than a `GuardianStop`, the
+   * next call on this instance goes on from the progress its discovery made; after any other end discovery reads
+   * the whole window.
    */
   async cycle(previousHeartbeatBlock?: BlockRef | null, earlierWork?: Work): Promise<CycleOutcome> {
     if (this.#activeCycle !== undefined) {
@@ -213,7 +224,7 @@ export class Guardian {
       const plan = planned;
       emitEvent(this.#setup.onEvent, { event: 'cycle.planned', ...context, result: plan });
 
-      const discovered = await this.discoverCandidatePositions(plan);
+      const discovered = await this.#continueDiscovery(plan);
       emitEvent(this.#setup.onEvent, {
         event: 'cycle.discovered',
         ...context,
@@ -252,6 +263,10 @@ export class Guardian {
           : attachWork(frozenCopy(await this.signalAndHeartbeat(screened)), screened.work());
       return this.#finishCycle(context, startedAt, outcome);
     } catch (error) {
+      // Contradicting evidence can come from the kept part, and going on from that would stop every later attempt.
+      if (error instanceof GuardianStop) {
+        this.#keptDiscovery = undefined;
+      }
       emitEvent(this.#setup.onEvent, {
         event: 'cycle.failed',
         ...context,
@@ -265,8 +280,15 @@ export class Guardian {
     }
   }
 
-  /** Report the outcome and hand it to the caller. */
+  /**
+   * Report the outcome and hand it to the caller. SDK safeguard: only an attempt that ran out of time hands its
+   * discovery on, since a full read could outlast every later attempt too. Otherwise the next one reads the whole
+   * window, which finds a log that an endpoint left out.
+   */
   #finishCycle(context: CycleContext, startedAt: number, outcome: CycleOutcome): CycleOutcome {
+    if (outcome.kind !== 'stale' || outcome.reason !== 'report-block-aged-out') {
+      this.#keptDiscovery = undefined;
+    }
     emitEvent(this.#setup.onEvent, { event: 'cycle.finished', ...context, startedAt, finishedAt: Date.now(), outcome });
     return outcome;
   }
@@ -301,14 +323,37 @@ export class Guardian {
   /**
    * Find the positions that may be due: [scan phase 2](../../docs/guardian-specification.md#scan-cycle)
    * and [Appendix B](../../docs/guardian-specification.md#b-discover-candidate-positions).
+   * This call always reads the whole window; only `cycle` goes on from an earlier discovery.
    */
   async discoverCandidatePositions(plan: ScanPlan): Promise<Discovered> {
+    return await this.#discover(plan);
+  }
+
+  /**
+   * Discover for `cycle`, going on with the kept candidates when they cover the same window from the same previous
+   * heartbeat. The end of the cycle decides whether they stay: see `cycle` and `#finishCycle`.
+   */
+  async #continueDiscovery(plan: ScanPlan): Promise<Discovered> {
+    const { from: windowStart, to: reportBlock } = plan.discoveryRange;
+    const kept = this.#keptDiscovery;
+    // A Guardian removed and added again can start another window without a previous heartbeat.
+    const isSameWindow = kept?.windowStart.hash === windowStart.hash;
+    const hasProgress = isSameWindow && kept.candidates.firstUnreadBlock > windowStart.number;
+    const canContinue = hasProgress && (await this.#canReuse(kept, plan));
+    const candidates = canContinue ? kept.candidates : new CandidatePositions(windowStart.number);
+    this.#keptDiscovery = { previousHeartbeatBlock: plan.previousHeartbeatBlock, reportBlock, windowStart, candidates };
+    return await this.#discover(plan, candidates);
+  }
+
+  /** Read phase 2's evidence, all of it or what `earlier` has not read, while the report block stays canonical. */
+  async #discover(plan: ScanPlan, earlier?: CandidatePositions): Promise<Discovered> {
     const markets = new Markets(this.#rpc, this.#setup.deployment.lidoLend);
     await this.#requireCanonicalBlock(plan.discoveryRange.to);
     const candidates = await markets.discoverCandidatePositions(
       plan,
       this.#setup.deployment.guardianSignals.address,
       this.#setup.historyReadConcurrency,
+      earlier,
     );
     await this.#requireCanonicalBlock(plan.discoveryRange.to);
     return new Discovered(plan, candidates);
@@ -325,7 +370,8 @@ export class Guardian {
    * - the newest lifecycle event that discovery read for the position is the event the earlier walk
    *   started from (`Work.newestEvents()`). Every change of a lot is such an event.
    *
-   * Every other position is walked, so the result equals a full reconstruction.
+   * Every other position is walked, so the result equals a full reconstruction. In a cycle that goes on from a
+   * kept discovery, the newest event can be the one the earlier attempt read, not a new read of it.
    *
    * The report block is checked canonical before and after the walks, as around discovery, so an
    * endpoint that moved to another branch meanwhile stops the attempt instead of feeding it a history.
@@ -737,21 +783,21 @@ export class Guardian {
   }
 
   /**
-   * Whether `earlierWork` was reconstructed from the plan's previous heartbeat at a report block that is
+   * Whether `earlier` evidence was read from the plan's previous heartbeat at a report block that is
    * still canonical and not after the plan's. That block's hash commits to every block below it.
    */
-  async #canReuse(earlierWork: Work, plan: ScanPlan): Promise<boolean> {
-    const earlierHeartbeat = earlierWork.previousHeartbeatBlock;
+  async #canReuse(earlier: Pick<Work, 'previousHeartbeatBlock' | 'reportBlock'>, plan: ScanPlan): Promise<boolean> {
+    const earlierHeartbeat = earlier.previousHeartbeatBlock;
     const currentHeartbeat = plan.previousHeartbeatBlock;
     const isSameCoverage =
       earlierHeartbeat === null || currentHeartbeat === null
         ? earlierHeartbeat === currentHeartbeat
         : earlierHeartbeat.hash === currentHeartbeat.hash;
-    if (!isSameCoverage || earlierWork.reportBlock.number > plan.discoveryRange.to.number) {
+    if (!isSameCoverage || earlier.reportBlock.number > plan.discoveryRange.to.number) {
       return false;
     }
-    const seen = await this.#rpc.getBlock(earlierWork.reportBlock.number);
-    return seen.hash === earlierWork.reportBlock.hash;
+    const seen = await this.#rpc.getBlock(earlier.reportBlock.number);
+    return seen.hash === earlier.reportBlock.hash;
   }
 
   async #requireCanonicalBlock(block: BlockRef): Promise<void> {
