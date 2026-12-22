@@ -51,8 +51,8 @@ test('latest-log search sorts a batch, decodes every returned log and stops befo
   );
 });
 
-/** A client over a node that serves at most two blocks per log query; `asked` records every range. */
-function twoBlockClient(maxLogBlockRange: number, asked: string[]): BaseRpcProvider {
+/** A client over a node that serves at most `servedBlocks` blocks per log query; `asked` records every range. */
+function twoBlockClient(maxLogBlockRange: number, asked: string[], servedBlocks = 2): BaseRpcProvider {
   return new BaseRpcProvider({
     maxLogBlockRange,
     request: rpcRequest((method, params) => {
@@ -62,7 +62,7 @@ function twoBlockClient(maxLogBlockRange: number, asked: string[]): BaseRpcProvi
       const from = Number(BigInt(String(filter.fromBlock)));
       const to = Number(BigInt(String(filter.toBlock)));
       asked.push(`${String(from)}-${String(to)}`);
-      if (to - from + 1 > 2) {
+      if (to - from + 1 > servedBlocks) {
         return Promise.reject(new Error('query returned more than 10000 results'));
       }
       return Promise.resolve([rawLog(from)]);
@@ -70,12 +70,12 @@ function twoBlockClient(maxLogBlockRange: number, asked: string[]): BaseRpcProvi
   });
 }
 
-test('a refused log range is read again in halves, and the rest of it at the size that worked', async () => {
+test('a refused log range is read again in halves, and only the refused part is read in smaller ranges', async () => {
   const asked: string[] = [];
   const client = twoBlockClient(8, asked);
   for (const [direction, expected] of [
-    ['forward', ['1-8', '1-4', '1-2', '3-4', '5-6', '7-8']],
-    ['backward', ['1-8', '5-8', '7-8', '5-6', '3-4', '1-2']],
+    ['forward', ['1-8', '1-4', '1-2', '3-4', '5-8', '5-6', '7-8']],
+    ['backward', ['1-8', '5-8', '7-8', '5-6', '1-4', '3-4', '1-2']],
   ] as const) {
     asked.length = 0;
     const batches: ChainLog[][] = [];
@@ -95,6 +95,22 @@ test('the static range after a refused one is tried whole again', async () => {
   }
   assert.deepEqual(asked, ['1-4', '1-2', '3-4', '5-8', '5-6', '7-8']);
   assert.equal(batches.length, 4);
+});
+
+test('a refused range is halved down to single blocks', async () => {
+  const asked: string[] = [];
+  const batches: ChainLog[][] = [];
+  for await (const logs of twoBlockClient(3, asked, 1).logBatches({ ...FILTER, toBlock: 3 }, 'forward')) {
+    batches.push(logs);
+  }
+  assert.deepEqual(asked, ['1-3', '1-2', '1-1', '2-2', '3-3']);
+  assert.equal(batches.length, 3);
+});
+
+test('the latest-log search stops at the first half that holds a log', async () => {
+  const asked: string[] = [];
+  await twoBlockClient(8, asked).getLastLog(FILTER, (log) => log.blockNumber);
+  assert.deepEqual(asked, ['1-8', '5-8', '7-8']);
 });
 
 test('receipt confirmation requires the inclusion block to remain canonical', async () => {

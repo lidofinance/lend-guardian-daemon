@@ -90,6 +90,7 @@ if ('previousHeartbeatBlock' in outcome) {
   - the previous heartbeat is the same as in that attempt;
   - that attempt's report block is not after this attempt's and is still canonical;
   - the position's newest lifecycle event is still the one that attempt's reconstruction started from.
+- **Attempts that run out of time.** After an attempt that ended with `report-block-aged-out`, or with an error other than a `GuardianStop` such as a failed read, the next `cycle` on the same `Guardian` continues its discovery instead of starting over, so several attempts together can read a range of blocks that one attempt cannot. Keep one `Guardian` for the life of the process, because this progress is held in memory only. If attempts keep ending with `report-block-aged-out` and most log reads return few logs, raise the client's `maxLogBlockRange`, so that discovery takes fewer reads. A log answer whose last supply is in the newest 256 blocks is read again in full, because an endpoint can still lack logs there; with a range as wide as the whole window, the next attempt can therefore start from the beginning.
 
 ### Screening, reports and events
 
@@ -166,7 +167,7 @@ The SDK checks some answers itself and stops the attempt when they disagree. The
 
 Against a node that answers wrongly or leaves logs out, these checks catch a first answer of the walk that differs from the newest event discovery read or sits on another branch, logs left out between two events of the walk whose positions then do not match, and a dust supply left out right before the activation that absorbed it. They miss these faults of such a node:
 
-- a supply that a lagging answer left out: discovery never finds its position, and the heartbeat then attests it unscreened;
+- a supply that a lagging answer left out: discovery never finds its position, and the heartbeat then attests it unscreened; an attempt that continues this discovery does not look for it again;
 - a position reused from an earlier attempt's `work`, which is not walked: if a lagging answer hides the position's newest event from discovery, the position keeps the anchors of a lot that has since activated or drained;
 - a log that an answer omitted below a position's newest event while the positions and the activations' supplies still match without it, in this attempt's walk or, for a reused position, in the earlier attempt's walk. Examples are a top-up together with a seizure of the same amount, and a maturity together with a new lot of the same size. Such a log stays omitted.
 
